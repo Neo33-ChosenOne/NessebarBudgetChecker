@@ -1,3 +1,4 @@
+import httpx
 import pytest
 
 from nessebar_budget import osn_sync
@@ -228,3 +229,21 @@ def test_a_listing_with_no_end_is_an_error_not_a_partial_result():
         new_items(lambda n: page, set(), DECISION)
     with pytest.raises(RuntimeError, match="no items at all"):
         new_items(lambda n: "<html>blocked</html>", {(2, "2015-11-17")}, DECISION)
+
+
+def test_the_listing_is_fetched_again_when_page_one_lists_nothing(monkeypatch):
+    listing = _page(DECISION.section, "РЕШЕНИЯ ОТ ПРОТОКОЛ № 2/17.11.2015 г.")
+    answers = [httpx.Response(503), httpx.Response(200, text="<html>busy</html>"), httpx.Response(200, text=listing)]
+    asked = []
+
+    def get(url, **_):
+        asked.append(url)
+        response = answers[len(asked) - 1]
+        response.request = httpx.Request("GET", url)
+        return response
+
+    monkeypatch.setattr(osn_sync.httpx, "get", get)
+    monkeypatch.setattr(osn_sync.time, "sleep", lambda seconds: None)
+
+    assert osn_sync._fetch_listing(DECISION, 1) == listing
+    assert asked == ["https://os-nessebar.eu/resheniya?page=1"] * 3

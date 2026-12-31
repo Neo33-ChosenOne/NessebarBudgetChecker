@@ -215,10 +215,13 @@ def _auth(token: str | None) -> dict[str, str]:
 
 
 def _fetch_listing(kind: Kind, page_no: int) -> str:
-    for attempt in range(3):  # the council's site answers 503 now and then
+    # The council's site now and then answers 503, or 200 with a page that lists
+    # nothing (seen from GitHub on 2026-12-31); both pass on a later try.
+    for attempt in range(3):
         url = (kind.listing or SITE + kind.section + "?page={}").format(page_no)
         r = httpx.get(url, timeout=60, follow_redirects=True)
-        if r.status_code < 500 or attempt == 2:
+        listed = page_no > 1 or f'{kind.section}/' in r.text  # only page 1 must list something
+        if (r.status_code < 500 and listed) or attempt == 2:
             break
         time.sleep(30)
     r.raise_for_status()
