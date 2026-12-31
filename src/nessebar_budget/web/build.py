@@ -530,7 +530,12 @@ def _build_contracts(
             contractor_name=e.contractor_name,
             contractor_eik=e.contractor_eik,
             contractor_key=contractor_key,
-            contractor_slug=_slugify(contractor_key) if contractor_key else None,
+            # only a signed contract puts its contractor on a page (_build_contractors)
+            contractor_slug=(
+                _slugify(contractor_key)
+                if contractor_key and e.contract_value_eur is not None
+                else None
+            ),
             is_signed=e.contract_value_eur is not None,
             procedure_type=_procedure_label(e.procedure_type),
             contract_date=e.contract_date,
