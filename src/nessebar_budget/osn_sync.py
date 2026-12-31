@@ -242,6 +242,7 @@ def _sync(
         raise RuntimeError(f"{len(new)} new items is implausible; rerun with --limit to override.")
     new = new[: args.limit or None]
     say(f"{kind.label}: {len(new) or 'няма'} нови (в OSN вече има {len(have)})")
+    refused = 0
 
     for key, title, url in new:  # oldest first, so a failure never leaves a gap
         response = page.goto(url, wait_until="networkidle")
@@ -263,8 +264,14 @@ def _sync(
             params=fields,
             files={"file": (name, pdf, "application/pdf")},
         )
-        if r.is_error:  # with the server's own words, which the status line lacks
-            raise RuntimeError(f"OSN refused {name}: {r.status_code} {r.text[:300]}")
+        if r.is_error:
+            # with the server's own words, which the status line lacks
+            refusal = f"OSN отказа {name}: {r.status_code} {r.text[:300]}"
+            if not args.since:
+                raise RuntimeError(refusal)  # stop here: the next run resumes from this one
+            say(f"  {refusal}")  # a backfill fills gaps whenever it runs, so it goes on
+            refused += 1
+            continue
         # OSN derives the identity from the file on its side; confirm it read it as
         # expected before sending the next one.
         if key not in osn_keys(osn, token, kind):
@@ -274,6 +281,8 @@ def _sync(
     if unreadable:
         say(f"  заглавия без дата, качете ги ръчно: {unreadable}")
         raise RuntimeError(f"{kind.name}: titles without a date (listed above)")
+    if refused:
+        raise RuntimeError(f"{kind.name}: OSN refused {refused} (listed above)")
 
 
 def send_summary(subject: str, body: str) -> None:
