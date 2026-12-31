@@ -1,20 +1,24 @@
-name: OSN invites and decisions sync
+name: OSN invites, decisions and notices sync
 
-# Copies council documents newly published on os-nessebar.eu to the OSN site:
-# the invitation to each session and the decisions it took. For each kind it
-# compares the council's listing with what OSN already holds, prints every
-# newer page to PDF and uploads it.
+# Copies newly published municipal documents to the OSN site: from the council's
+# os-nessebar.eu the invitation to each session and the decisions it took, and
+# from nesebar.bg/obiavi the municipality's notices. For each kind it compares
+# the source listing with what OSN already holds, prints every newer page to PDF
+# and uploads it. Every run e-mails a short summary of what it did.
 #
 # It runs twice a day because an invitation is published only 1-8 days before
-# its session and is useless afterwards. Most runs find nothing new and upload
+# its session and is useless afterwards. Many runs find nothing new and upload
 # nothing.
 #
 # Needs three repository secrets: OSN_API_URL (e.g. https://host, no trailing
-# slash), OSN_USERNAME, OSN_PASSWORD. A manual run defaults to a dry run: the
+# slash), OSN_USERNAME, OSN_PASSWORD. For the summary e-mail: NOTIFY_EMAIL_TO,
+# SMTP_USERNAME, SMTP_PASSWORD (and SMTP_HOST if the sender is not Gmail); without
+# them the summary is only in the log. A manual run defaults to a dry run: the
 # PDFs land in the run's artifacts and nothing is uploaded.
 on:
   schedule:
-    - cron: "0 5,16 * * *"
+    # Not on the hour: GitHub delays or drops scheduled runs queued at :00.
+    - cron: "37 5,16 * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -25,6 +29,15 @@ on:
         description: "Send at most this many of each kind, oldest first (0 = all)"
         type: number
         default: 0
+      only:
+        description: "Sync this kind only"
+        type: choice
+        options: [all, invite, decision, notice]
+        default: all
+      since:
+        description: "Backfill: also send older items OSN lacks, back to this date (YYYY-MM-DD)"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -53,12 +66,23 @@ jobs:
           pip install -e .
           playwright install --with-deps chromium
 
-      - name: Sync new invites and decisions
+      - name: Sync new invites, decisions and notices
         env:
           OSN_API_URL: ${{ secrets.OSN_API_URL }}
           OSN_USERNAME: ${{ secrets.OSN_USERNAME }}
           OSN_PASSWORD: ${{ secrets.OSN_PASSWORD }}
-        run: python -m nessebar_budget.osn_sync ${{ inputs.dry_run && '--dry-run' || '' }} --limit ${{ inputs.limit || 0 }}
+          NOTIFY_EMAIL_TO: ${{ secrets.NOTIFY_EMAIL_TO }}
+          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          # an unset secret arrives as "", which would override the default host
+          SMTP_HOST: ${{ secrets.SMTP_HOST || 'smtp.gmail.com' }}
+          ONLY: ${{ inputs.only != 'all' && inputs.only || '' }}
+          SINCE: ${{ inputs.since }}
+        run: >-
+          python -m nessebar_budget.osn_sync
+          ${{ inputs.dry_run && '--dry-run' || '' }}
+          --limit ${{ inputs.limit || 0 }}
+          ${ONLY:+--only "$ONLY"} ${SINCE:+--since "$SINCE"}
 
       - name: Keep the rendered PDFs
         if: always()

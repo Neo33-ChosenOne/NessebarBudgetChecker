@@ -1,13 +1,18 @@
+import pytest
+
+from nessebar_budget import osn_sync
 from nessebar_budget.osn_sync import (
     KINDS,
     invite_pdf_name,
     new_items,
+    notice_fields,
+    notice_key,
     pdf_name,
     protocol_key,
     session_date,
 )
 
-INVITE, DECISION = KINDS
+INVITE, DECISION, NOTICE = KINDS
 
 
 def _page(section: str, *titles: str) -> str:
@@ -98,3 +103,126 @@ def test_new_invites_are_matched_by_session_date_and_ignore_other_sections():
     assert unreadable == []
     assert INVITE.osn_key({"date": "2026-05-05"}) == "2026-05-05"
     assert DECISION.osn_key({"protocol": "№ 26/05.05.2026 Г."}) == (26, "2026-05-05")
+
+
+def test_backfill_takes_what_osn_lacks_back_to_the_date_each_key_once():
+    page = _page(
+        INVITE.section,
+        "ПОКАНА ЗА РЕДОВНО ЗАСЕДАНИЕ НА ОБЩИНСКИ СЪВЕТ-НЕСЕБЪР 19.11.2026 Г.",  # on OSN
+        "ПОКАНА ЗА РЕДОВНО ЗАСЕДАНИЕ НА ОБЩИНСКИ СЪВЕТ-НЕСЕБЪР 04.09.2026 Г.",
+        "Покана - за редовно заседание на 04.09.2026 г.",  # same session listed twice
+        "ПОКАНА ЗА РЕДОВНО ЗАСЕДАНИЕ НА ОБЩИНСКИ СЪВЕТ-НЕСЕБЪР 26.06.2026 Г.",  # on OSN
+        "ПОКАНА ЗА РЕДОВНО ЗАСЕДАНИЕ НА ОБЩИНСКИ СЪВЕТ-НЕСЕБЪР 05.02.2025 Г.",
+        "ПОКАНА ЗА РЕДОВНО ЗАСЕДАНИЕ НА ОБЩИНСКИ СЪВЕТ-НЕСЕБЪР 20.12.2024 Г.",  # before the date
+        "ПОКАНА ЗА РЕДОВНО ЗАСЕДАНИЕ НА ОБЩИНСКИ СЪВЕТ-НЕСЕБЪР 01.03.2025 Г.",  # never reached
+    )
+    have = {"2026-11-19", "2026-06-26"}
+
+    new, _ = new_items(lambda n: page if n == 1 else "", have, INVITE, since="2025-01-01")
+
+    assert [(key, title[:6]) for key, title, _ in new] == [
+        ("2025-02-05", "ПОКАНА"),
+        ("2026-09-04", "ПОКАНА"),
+    ]
+    # decisions are keyed (number, date); the date is still what is compared
+    decisions = _page(DECISION.section, "РЕШЕНИЯ ОТ ПРОТОКОЛ № 9/05.02.2025 г.", "№ 8/20.12.2024 г.")
+    new, _ = new_items(lambda n: decisions if n == 1 else "", set(), DECISION, since="2025-01-01")
+    assert [key for key, _, _ in new] == [(9, "2025-02-05")]
+
+
+def test_summary_is_mailed_only_when_the_smtp_account_is_set(monkeypatch, capsys):
+    sent = []
+
+    class FakeSMTP:
+        def __init__(self, host, port, timeout):
+            sent.append((host, port))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def login(self, user, password):
+            sent.append((user, password))
+
+        def send_message(self, msg):
+            sent.append((msg["To"], msg["From"], msg["Subject"], msg.get_content().strip()))
+
+    monkeypatch.setattr(osn_sync.smtplib, "SMTP_SSL", FakeSMTP)
+    monkeypatch.chdir("/")  # away from any local .env
+    for name in ("SMTP_USERNAME", "SMTP_PASSWORD", "NOTIFY_EMAIL_TO", "SMTP_HOST"):
+        monkeypatch.delenv(name, raising=False)
+
+    osn_sync.send_summary("OSN: няма нови документи", "Покани: няма нови")
+    assert sent == [] and "not sent" in capsys.readouterr().out
+
+    monkeypatch.setenv("SMTP_USERNAME", "sender@example.org")
+    monkeypatch.setenv("SMTP_PASSWORD", "app-password")
+    monkeypatch.setenv("NOTIFY_EMAIL_TO", "reader@example.org")
+    osn_sync.send_summary("OSN: качени документи: 1", "Покани: 1 нови\n  качено: x.pdf")
+    assert sent == [
+        ("smtp.gmail.com", 465),
+        ("sender@example.org", "app-password"),
+        (
+            "reader@example.org",
+            "sender@example.org",
+            "OSN: качени документи: 1",
+            "Покани: 1 нови\n  качено: x.pdf",
+        ),
+    ]
+
+
+def test_notices_are_matched_by_title_and_the_date_in_their_address():
+    site = "https://nesebar.bg/obiavi"
+    title = "СЪОБЩЕНИЕ  изх. № Н2-УТ-7889-001/18.12.2026г."
+    key = ("СЪОБЩЕНИЕ изх. № Н2-УТ-7889-001/18.12.2026г.", "2026-12-23")
+    assert notice_key(title, f"{site}/2026/12/23/x/") == key
+    # the page's own <title>, which the upload is checked against
+    assert notice_key(f"{title} – ИНФОЦЕНТЪР – ОБЯВИ И СЪОБЩЕНИЯ", f"{site}/2026/12/23/x/") == key
+    assert notice_key(title, f"{site}/category/x/") is None
+    assert NOTICE.osn_key({"name": key[0], "date": "2026-12-23", "section": "Търгове"}) == key
+    assert NOTICE.pdf_name(key, title) == "2026-12-23 СЪОБЩЕНИЕ изх. № Н2-УТ-7889-001-18.12.2026г..pdf"
+
+    page = "".join(
+        f'<article><h3 class="post-title"><a href="{site}/{path}/">{text}</a></h3></article>'
+        for path, text in [
+            ("2026/12/27/a", "Заповеди"),
+            ("2026/12/23/b-2", title),  # posted twice
+            ("2026/12/23/b", title),
+            ("2026/12/22/c", "Уведомление РИОСВ"),  # on OSN
+            ("2026/12/21/d", "Конкурс"),
+        ]
+    )
+    new, unreadable = new_items(
+        lambda n: page if n == 1 else "", {("Уведомление РИОСВ", "2026-12-22")}, NOTICE
+    )
+    assert [k for k, _, _ in new] == [key, ("Заповеди", "2026-12-27")]
+    assert new[0][2] == f"{site}/2026/12/23/b-2/" and unreadable == []
+
+
+def test_a_notice_is_sent_with_its_topic_or_the_general_one():
+    class Page:
+        def __init__(self, *filed):
+            self.filed = filed
+
+        def locator(self, selector):
+            assert selector == 'a[rel~="category"]'
+            return self
+
+        def all_inner_texts(self):
+            return list(self.filed)
+
+    key = ("Уведомление РИОСВ", "2026-12-23")
+    expected = {"name": "Уведомление РИОСВ", "date": "2026-12-23"}
+    assert notice_fields(key, Page("Обяви", " Устройство на територията ")) == {
+        **expected,
+        "section": "Устройство на територията",
+    }
+    assert notice_fields(key, Page("Обяви")) == {**expected, "section": "Обяви"}
+
+
+def test_a_listing_with_no_end_is_an_error_not_a_partial_result():
+    page = _page(DECISION.section, "РЕШЕНИЯ ОТ ПРОТОКОЛ № 2/17.11.2015 г.")
+    with pytest.raises(RuntimeError, match="no end of the listing"):
+        new_items(lambda n: page, set(), DECISION)

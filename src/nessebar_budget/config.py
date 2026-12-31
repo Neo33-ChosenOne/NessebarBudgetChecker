@@ -33,6 +33,13 @@ class Settings(BaseSettings):
     osn_username: str | None = None
     osn_password: str | None = None
 
+    #: Where osn_sync e-mails its run summary, and the account that sends it
+    #: (for Gmail: the address and an app password).
+    notify_email_to: str | None = None
+    smtp_host: str = "smtp.gmail.com"
+    smtp_username: str | None = None
+    smtp_password: str | None = None
+
     database_url: str = "sqlite:///data/nessebar.db"
 
     data_dir: Path = Path("data")

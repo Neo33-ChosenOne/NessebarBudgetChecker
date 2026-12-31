@@ -5,7 +5,7 @@ This project ships with three workflows under `.github/workflows/`:
 | Workflow | Trigger | What it does |
 |---|---|---|
 | `ci.yml` | push/PR to `main` | `ruff check` + `pytest -q`. No data, no deploy. |
-| `weekly.yml` | Monday 05:00 UTC (cron), or manual | Scrapes all sources, parses/analyzes, sends pending Telegram alerts, commits `data/nessebar.db` if it changed, builds the static site, deploys it to GitHub Pages. |
+| `weekly.yml` | Monday 05:17 UTC (cron), or manual | Scrapes all sources, parses/analyzes, sends pending Telegram alerts, commits `data/nessebar.db` if it changed, builds the static site, deploys it to GitHub Pages. |
 | `pages.yml` | push to `main` touching `src/nessebar_budget/web/**` or `data/**`, or manual | Rebuilds + redeploys the static site only (no scraping) — e.g. after a template/CSS change. |
 
 Everything below is a one-time setup you (the repo owner) need to do in the
@@ -156,20 +156,39 @@ inside GitHub Actions' free-tier minutes for a once-a-week job on a public
 repo (public repos get unlimited free Actions minutes on standard runners;
 there is nothing to pay for here as long as the repo stays public).
 
-## OSN invites and decisions sync (separate workflow)
+## OSN invites, decisions and notices sync (separate workflow)
 
-`.github/workflows/osn-decisions.yml` runs twice a day (05:00 and 16:00 UTC)
-and copies council documents newly published on os-nessebar.eu to the OSN
-site (`nessebar_budget/osn_sync.py`): the invitation to each session and the
-decisions it took. It is independent of the weekly pipeline and commits
-nothing. Add three repository secrets (same place as the Telegram ones):
+`.github/workflows/osn-decisions.yml` runs twice a day (05:37 and 16:37 UTC)
+and copies newly published municipal documents to the OSN site
+(`nessebar_budget/osn_sync.py`): from the council's os-nessebar.eu the
+invitation to each session and the decisions it took, and from
+nesebar.bg/obiavi the municipality's notices (each sent with its title, date
+and topic). It is independent of the weekly pipeline and commits nothing. Add
+three repository secrets (same place as the Telegram ones):
 
 - `OSN_API_URL` — the OSN server's base URL, `https://…` with no trailing slash
 - `OSN_USERNAME`
 - `OSN_PASSWORD`
 
-A manual run (**Actions** → **OSN invites and decisions sync** → **Run
-workflow**) is a dry run unless you untick the box: it uploads nothing and
-leaves the PDFs it would have sent in the run's `osn-pdfs` artifact. The
+Every run ends with a short summary of what it uploaded (or that nothing was
+new, or what failed). To have it e-mailed, add three more secrets; without
+them the summary is only in the run's log:
+
+- `NOTIFY_EMAIL_TO` — who receives it
+- `SMTP_USERNAME` — the sending address (for Gmail, the full address)
+- `SMTP_PASSWORD` — its password (for Gmail, an app password, which needs
+  2-step verification on that account)
+- `SMTP_HOST` — only if the sender is not Gmail (port 465, TLS)
+
+A manual run (**Actions** → **OSN invites, decisions and notices sync** →
+**Run workflow**) is a dry run unless you untick the box: it uploads nothing
+and leaves the PDFs it would have sent in the run's `osn-pdfs` artifact. The
 scheduled runs upload. A red run means an item could not be uploaded or its
-title has no date; the log names it, and the other kind is still processed.
+title has no date; the summary names it, and the other kinds are still
+processed.
+
+A normal run only sends what is listed above the newest item OSN already
+holds. To fill in older ones, run it by hand with **since** set to a date
+(`YYYY-MM-DD`), and **only** set to one kind if the others should be left
+alone: it then sends everything from that date on that OSN lacks. A kind OSN
+holds nothing of yet needs one such run first.

@@ -2,11 +2,12 @@ name: Weekly data pipeline
 
 # Scrapes fresh data, re-parses/analyzes it, sends any pending Telegram
 # notifications, commits the updated SQLite DB under data/, then builds and
-# deploys the static site to GitHub Pages. Runs every Monday at 05:00 UTC,
+# deploys the static site to GitHub Pages. Runs every Monday at 05:17 UTC,
 # or on demand via "Run workflow" above.
 on:
   schedule:
-    - cron: "0 5 * * 1"
+    # Not on the hour: GitHub delays or drops scheduled runs queued at :00.
+    - cron: "17 5 * * 1"
   workflow_dispatch: {}
 
 permissions:

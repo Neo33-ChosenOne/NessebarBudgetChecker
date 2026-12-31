@@ -65,7 +65,7 @@ request which tool you used and for what.
 
 ```
                  ┌─────────────────────────────┐
-  Monday 05:00   │   GitHub Actions: weekly.yml │
+  Monday 05:17   │   GitHub Actions: weekly.yml │
   UTC (cron) ───▶│   "pipeline weekly":         │
   or manual      │   scrape → parse → analyze   │
                  │   → notify → build site      │

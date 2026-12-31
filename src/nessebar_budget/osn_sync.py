@@ -1,25 +1,34 @@
-"""Copy newly published council documents from os-nessebar.eu to the OSN site.
+"""Copy newly published municipal documents to the OSN site.
 
-Two kinds, handled the same way: the invitation (покана) to each session and
-the decisions (решения) it took. The council publishes both as web pages, not
-files. OSN stores each as a Chrome "print to PDF" copy of the page and reads
-the session date (and, for decisions, the protocol number) from the file name,
-so this does the same for whatever is listed above the newest one OSN holds.
+Three kinds, handled the same way. From the council's site, os-nessebar.eu: the
+invitation (покана) to each session and the decisions (решения) it took. From
+the municipality's announcements, nesebar.bg/obiavi: every notice (уведомление).
+All are published as web pages, not files. OSN stores each as a Chrome "print
+to PDF" copy of the page. For the council's two it reads the session date (and,
+for decisions, the protocol number) from the file name; a notice is sent with
+its title, date and topic. This does that for whatever is listed above the
+newest one OSN holds.
 
     python -m nessebar_budget.osn_sync            # render and upload
     python -m nessebar_budget.osn_sync --dry-run  # render only, upload nothing
+    python -m nessebar_budget.osn_sync --only invite --since 2025-01-01  # backfill
 
 Nothing is stored between runs: OSN's own lists are the record of what exists.
+Every run ends with a short summary, printed and e-mailed (see `send_summary`).
 """
 
 from __future__ import annotations
 
 import argparse
 import re
+import smtplib
 import sys
+import time
 import traceback
 from collections.abc import Callable, Hashable
 from dataclasses import dataclass
+from datetime import date
+from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
 
@@ -31,10 +40,7 @@ from nessebar_budget.config import get_settings
 
 SITE = "https://os-nessebar.eu"
 OUT_DIR = Path("data/cache/osn_sync")  # gitignored; the workflow keeps it as an artifact
-MAX_PAGES = 30  # the listings have 11 pages of 10; this only bounds a broken pager
-# The council holds about one session a month. More new items than this means the
-# comparison with OSN broke, and uploading them would flood the site with duplicates.
-MAX_UNATTENDED = 12
+MAX_PAGES = 30  # the council's listings have 11 pages of 10; this bounds a broken pager
 _DATE = r"(\d{2})\.(\d{2})\.(\d{4})"
 _PROTOCOL = re.compile(rf"№\s*(\d+)\s*[/_]\s*{_DATE}")
 
@@ -73,58 +79,106 @@ def invite_pdf_name(date: str, title: str) -> str:
     )
 
 
+def notice_key(title: str | None, url: str | None) -> tuple[str, str] | None:
+    """(title, ISO date) of an announcement; the date is the one in its address.
+
+    Takes the title as the listing gives it or as the page's own <title> does.
+    """
+    m = re.search(r"/obiavi/(\d{4})/(\d{2})/(\d{2})/", url or "")
+    name = " ".join((title or "").split()).removesuffix(" – ИНФОЦЕНТЪР – ОБЯВИ И СЪОБЩЕНИЯ")
+    return (name, f"{m[1]}-{m[2]}-{m[3]}") if m and name else None
+
+
+def notice_fields(key: tuple[str, str], page: Any) -> dict[str, str]:
+    """What OSN asks for with a notice, the topic read from the loaded page."""
+    # every announcement is filed under "Обяви", most under one topic as well
+    filed = [text.strip() for text in page.locator('a[rel~="category"]').all_inner_texts()]
+    topics = [text for text in filed if text != "Обяви"]
+    return {"name": key[0], "date": key[1], "section": (topics or ["Обяви"])[0]}
+
+
 @dataclass(frozen=True)
 class Kind:
     name: str  # also the path segment of OSN's API for this kind
-    section: str  # path of the council's listing
-    key: Callable[[str | None], Hashable | None]  # identity of an item, from its title
+    label: str  # what the run summary calls it
+    section: str  # path that marks an item's link in the listing
+    key: Callable[[str | None, str | None], Hashable | None]  # identity, from title and URL
     osn_key: Callable[[dict[str, Any]], Hashable | None]  # the same identity, from OSN's record
     pdf_name: Callable[[Any, str], str]  # (key, title) -> file name
+    listing: str = ""  # URL of listing page {}, when it is not SITE + section + "?page={}"
+    fields: Callable[[Any, Any], dict[str, str]] = lambda _key, _page: {}  # sent with the file
+    # More new items than this means the comparison with OSN broke, and uploading
+    # them would flood the site with duplicates. The council meets about monthly.
+    cap: int = 12
 
 
 KINDS = (
     # Invitations first: they only matter before the session.
     Kind(
         "invite",
+        "Покани",
         "/zasedaniya-na-obshtinski-savet-i-materiali",
-        session_date,
+        lambda title, _url: session_date(title),
         lambda record: record.get("date"),
         invite_pdf_name,
     ),
     Kind(
         "decision",
+        "Решения",
         "/resheniya",
-        protocol_key,
+        lambda title, _url: protocol_key(title),
         lambda record: protocol_key(record.get("protocol")),
         lambda key, _title: pdf_name(key),
+    ),
+    Kind(
+        "notice",
+        "Уведомления",
+        "/obiavi",
+        notice_key,
+        lambda record: (" ".join(record["name"].split()), record["date"]),
+        # the title can hold "/" and run long; OSN shows the name sent with it, not this
+        lambda key, _title: f"{key[1]} {key[0][:80]}.pdf".replace("/", "-"),
+        listing="https://nesebar.bg/obiavi/page/{}/",
+        fields=notice_fields,
+        cap=40,  # several announcements appear on a working day
     ),
 )
 
 
 def new_items(
-    fetch_page: Callable[[int], str], have: set[Hashable], kind: Kind
+    fetch_page: Callable[[int], str], have: set[Hashable], kind: Kind, since: str | None = None
 ) -> tuple[list[tuple[Hashable, str, str]], list[str]]:
     """Items listed above the newest one in `have`, oldest first, as (key, title, url).
 
     The listing is newest first, so reading stops at the first item OSN already
     has. Also returns the titles above that point that carry no date and
     therefore cannot be matched or named.
+
+    With `since` (an ISO date) it backfills instead: everything dated from then
+    on that OSN lacks, wherever it sits among the ones OSN has.
     """
     new: list[tuple[Hashable, str, str]] = []
     unreadable: list[str] = []
+    seen = set(have)  # a key listed twice is taken once, from its newer page
     for page_no in range(1, MAX_PAGES + 1):
         links = BeautifulSoup(fetch_page(page_no), "lxml").select(f'h3 a[href*="{kind.section}/"]')
         for a in links:
             title = " ".join(a.get_text().split())
-            key = kind.key(title)
+            key = kind.key(title, a["href"])
             if key is None:
                 unreadable.append(title)
-            elif key in have:
+            elif since is None and key in have:
                 return new[::-1], unreadable
-            else:
+            elif since is not None and (key if isinstance(key, str) else key[-1]) < since:
+                return new[::-1], unreadable  # the key is the date, or ends with it
+            elif key not in seen:
+                seen.add(key)
                 new.append((key, title, a["href"]))
         if not links:
             break
+    else:
+        # reached only when OSN holds nothing listed here, or `since` is far back
+        raise RuntimeError(f"{kind.name}: no end of the listing within {MAX_PAGES} pages.")
     return new[::-1], unreadable
 
 
@@ -135,6 +189,10 @@ def osn_keys(client: httpx.Client, token: str | None, kind: Kind) -> set[Hashabl
         r.raise_for_status()
         records = r.json()
     else:
+        if kind.name == "notice":
+            # shortcut: no public list of notices is known, so a login-less dry run
+            # takes them all as new (use --since). Real runs log in.
+            return set()
         r = client.get("/api/public/os-documents/decision/all")
         r.raise_for_status()
         records = r.json()
@@ -154,33 +212,49 @@ def _auth(token: str | None) -> dict[str, str]:
 
 
 def _fetch_listing(kind: Kind, page_no: int) -> str:
-    r = httpx.get(SITE + kind.section, params={"page": page_no}, timeout=60, follow_redirects=True)
+    for attempt in range(3):  # the council's site answers 503 now and then
+        url = (kind.listing or SITE + kind.section + "?page={}").format(page_no)
+        r = httpx.get(url, timeout=60, follow_redirects=True)
+        if r.status_code < 500 or attempt == 2:
+            break
+        time.sleep(30)
     r.raise_for_status()
     return r.text
 
 
-def _sync(kind: Kind, osn: httpx.Client, token: str | None, page: Any, limit: int, dry_run: bool):
-    new, unreadable = new_items(lambda n: _fetch_listing(kind, n), osn_keys(osn, token, kind), kind)
-    if len(new) > MAX_UNATTENDED and not limit:
+def _sync(
+    kind: Kind,
+    osn: httpx.Client,
+    token: str | None,
+    page: Any,
+    args: argparse.Namespace,
+    say: Callable[[str], None],
+) -> None:
+    have = osn_keys(osn, token, kind)
+    new, unreadable = new_items(lambda n: _fetch_listing(kind, n), have, kind, args.since)
+    if len(new) > kind.cap and not (args.limit or args.since):
         raise RuntimeError(f"{len(new)} new items is implausible; rerun with --limit to override.")
-    new = new[: limit or None]
-    print(f"{kind.name}: {len(new)} new {[key for key, _, _ in new]}")
+    new = new[: args.limit or None]
+    say(f"{kind.label}: {len(new)} нови" if new else f"{kind.label}: няма нови")
 
     for key, title, url in new:  # oldest first, so a failure never leaves a gap
         response = page.goto(url, wait_until="networkidle")
-        if not (response and response.ok) or kind.key(page.title()) != key:
+        if not (response and response.ok) or kind.key(page.title(), page.url) != key:
             raise RuntimeError(f"{url} did not load as {key}; nothing uploaded for it.")
         # 0.4in is Chrome's print-dialog default, as in the copies already on OSN.
         edges = ("top", "right", "bottom", "left")
         pdf = page.pdf(format="A4", margin=dict.fromkeys(edges, "0.4in"))
         name = kind.pdf_name(key, title)
         (OUT_DIR / name).write_bytes(pdf)
-        if dry_run:
-            print(f"would upload {name} ({len(pdf) // 1024} KB)")
+        fields = kind.fields(key, page)
+        time.sleep(10)  # nesebar.bg asks crawlers to wait 10 s between pages; matters in a backfill
+        if args.dry_run:
+            say(f"  проба, не е качено: {name} ({len(pdf) // 1024} KB) {fields or ''}".rstrip())
             continue
         r = osn.post(
             f"/api/admin/os-documents/{kind.name}/upload",
             headers=_auth(token),
+            params=fields,
             files={"file": (name, pdf, "application/pdf")},
         )
         r.raise_for_status()
@@ -188,16 +262,39 @@ def _sync(kind: Kind, osn: httpx.Client, token: str | None, page: Any, limit: in
         # expected before sending the next one.
         if key not in osn_keys(osn, token, kind):
             raise RuntimeError(f"Uploaded {name} but OSN does not list {key}; stopping.")
-        print(f"uploaded {name}")
+        say(f"  качено: {name}")
 
     if unreadable:
-        raise RuntimeError(f"Titles without a date, upload these by hand: {unreadable}")
+        say(f"  заглавия без дата, качете ги ръчно: {unreadable}")
+        raise RuntimeError(f"{kind.name}: titles without a date (listed above)")
+
+
+def send_summary(subject: str, body: str) -> None:
+    """E-mail the run summary; without the SMTP settings it only says so."""
+    s = get_settings()
+    if not (s.smtp_username and s.smtp_password and s.notify_email_to):
+        print("Summary e-mail not sent: SMTP_USERNAME, SMTP_PASSWORD, NOTIFY_EMAIL_TO are not set.")
+        return
+    msg = EmailMessage()
+    msg["Subject"], msg["From"], msg["To"] = subject, s.smtp_username, s.notify_email_to
+    msg.set_content(body)
+    # shortcut: implicit TLS on port 465 only (Gmail and most providers); add a
+    # port setting if a provider needs STARTTLS on 587.
+    with smtplib.SMTP_SSL(s.smtp_host, 465, timeout=60) as smtp:
+        smtp.login(s.smtp_username, s.smtp_password)
+        smtp.send_message(msg)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--dry-run", action="store_true", help="render PDFs, upload nothing")
     parser.add_argument("--limit", type=int, default=0, help="send at most N per kind, oldest first")
+    parser.add_argument("--only", choices=[kind.name for kind in KINDS], help="sync this kind only")
+    parser.add_argument(
+        "--since",
+        type=lambda text: date.fromisoformat(text).isoformat(),
+        help="backfill: also send older items OSN lacks, back to this date (YYYY-MM-DD)",
+    )
     args = parser.parse_args()
 
     settings = get_settings()
@@ -208,6 +305,12 @@ def main() -> int:
         sys.exit("OSN_USERNAME / OSN_PASSWORD are not set (use --dry-run to only render).")
 
     failed = False
+    report: list[str] = []
+
+    def say(line: str) -> None:
+        print(line)
+        report.append(line)
+
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     # TLS verification stays on: this client sends the admin password.
     with httpx.Client(base_url=settings.osn_api_url, timeout=300) as osn, sync_playwright() as pw:
@@ -225,12 +328,25 @@ def main() -> int:
         browser = pw.chromium.launch()
         page = browser.new_page()
         for kind in KINDS:
+            if args.only and kind.name != args.only:
+                continue
             try:
-                _sync(kind, osn, token, page, args.limit, args.dry_run)
-            except Exception:  # noqa: BLE001 -- one kind failing must not hold back the other
+                _sync(kind, osn, token, page, args, say)
+            except Exception as exc:  # noqa: BLE001 -- one kind failing must not hold back the other
                 traceback.print_exc()
+                say(f"{kind.label}: ГРЕШКА: {exc}")
                 failed = True
         browser.close()
+
+    uploaded = sum(line.startswith("  качено:") for line in report)
+    subject = "грешка при синхронизацията" if failed else "няма нови документи"
+    if uploaded:
+        subject = f"качени документи: {uploaded}" + (", но има и грешка" if failed else "")
+    try:
+        send_summary(("[проба] " if args.dry_run else "") + f"OSN: {subject}", "\n".join(report))
+    except Exception:  # noqa: BLE001 -- the uploads are done; a mail problem only turns the run red
+        traceback.print_exc()
+        failed = True
     return 1 if failed else 0
 
 
