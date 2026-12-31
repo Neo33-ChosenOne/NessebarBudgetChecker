@@ -444,7 +444,9 @@ class EopScraper(Scraper):
         page_size: int = 50,
         delay: float = 1.0,
         max_pages: int | None = None,
-        max_retries: int = 5,  # the portal drops ~1 request in 10 without replying
+        # The portal drops about 1 request in 7 without replying, repeats included
+        # (71 of ~500 in the 2026-12-31 run); 8 tries make a lost call a non-event.
+        max_retries: int = 8,
         client: httpx.Client | None = None,
     ) -> None:
         self.org_name = org_name
