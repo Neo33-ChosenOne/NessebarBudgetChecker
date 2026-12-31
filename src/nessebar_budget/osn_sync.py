@@ -175,6 +175,9 @@ def new_items(
                 seen.add(key)
                 new.append((key, title, a["href"]))
         if not links:
+            if page_no == 1:
+                # "nothing new" must not be what a blocked or redesigned page looks like
+                raise RuntimeError(f"{kind.name}: the listing shows no items at all.")
             break
     else:
         # reached only when OSN holds nothing listed here, or `since` is far back
@@ -235,7 +238,7 @@ def _sync(
     if len(new) > kind.cap and not (args.limit or args.since):
         raise RuntimeError(f"{len(new)} new items is implausible; rerun with --limit to override.")
     new = new[: args.limit or None]
-    say(f"{kind.label}: {len(new)} нови" if new else f"{kind.label}: няма нови")
+    say(f"{kind.label}: {len(new) or 'няма'} нови (в OSN вече има {len(have)})")
 
     for key, title, url in new:  # oldest first, so a failure never leaves a gap
         response = page.goto(url, wait_until="networkidle")
@@ -273,7 +276,7 @@ def send_summary(subject: str, body: str) -> None:
     """E-mail the run summary; without the SMTP settings it only says so."""
     s = get_settings()
     if not (s.smtp_username and s.smtp_password and s.notify_email_to):
-        print("Summary e-mail not sent: SMTP_USERNAME, SMTP_PASSWORD, NOTIFY_EMAIL_TO are not set.")
+        print("Summary e-mail not sent: it needs SMTP_USERNAME, SMTP_PASSWORD and NOTIFY_EMAIL_TO.")
         return
     msg = EmailMessage()
     msg["Subject"], msg["From"], msg["To"] = subject, s.smtp_username, s.notify_email_to

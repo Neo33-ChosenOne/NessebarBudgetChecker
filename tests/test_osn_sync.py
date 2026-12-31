@@ -226,3 +226,5 @@ def test_a_listing_with_no_end_is_an_error_not_a_partial_result():
     page = _page(DECISION.section, "РЕШЕНИЯ ОТ ПРОТОКОЛ № 2/17.11.2015 г.")
     with pytest.raises(RuntimeError, match="no end of the listing"):
         new_items(lambda n: page, set(), DECISION)
+    with pytest.raises(RuntimeError, match="no items at all"):
+        new_items(lambda n: "<html>blocked</html>", {(2, "2015-11-17")}, DECISION)
