@@ -1,9 +1,8 @@
 """Scraper for ЦАИС ЕОП (service.eop.bg) — Bulgaria's public procurement register.
 
-Talks directly to the JSON-RPC-ish backend at ``service.eop.bg/NX1Service.svc``
-(no auth, wide-open CORS — see ``docs/sources/EOP_API.md``, captured by replaying
-the real app.eop.bg Angular SPA's XHRs with Playwright). This module re-implements
-that capture as a small, polite, cached httpx client.
+Calls the anonymous ``service.eop.bg/api/v1`` REST API that the public
+app.eop.bg web app uses (see ``docs/sources/EOP_API.md``) through a small,
+polite, cached httpx client.
 
 Currency-code assumption (see ``CURRENCY_CODES`` below): confirmed from
 ``data/samples/eop_contracts_nesebar_page1.json`` and
@@ -27,6 +26,7 @@ import re
 import time
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 from bs4 import BeautifulSoup
@@ -36,7 +36,7 @@ from nessebar_budget.scrapers.base import Scraper
 
 logger = logging.getLogger(__name__)
 
-EOP_SERVICE_URL = "https://service.eop.bg/NX1Service.svc"
+EOP_SERVICE_URL = "https://service.eop.bg/api/v1"
 EOP_APP_URL = "https://app.eop.bg"
 
 #: Default search term / known identity for Община Несебър (docs/sources/EOP_API.md).
@@ -49,6 +49,8 @@ NESSEBAR_EIK = "000057122"
 CURRENCY_CODES = {1: "EUR", 2: "USD", 3: "BGN"}
 
 _NET_DATE_RE = re.compile(r"/Date\((-?\d+)(?:[+-]\d{4})?\)/")
+_ISO_DATETIME_RE = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)?")
+_SOFIA = ZoneInfo("Europe/Sofia")
 
 _UA = (
     "NessebarBudgetMonitor/0.1 (+local civic budget-monitoring project; "
@@ -70,6 +72,26 @@ def _parse_net_date(value: str | None) -> dt.datetime | None:
         return None
     millis = int(match.group(1))
     return dt.datetime.fromtimestamp(millis / 1000, tz=dt.UTC).replace(tzinfo=None)
+
+
+def _to_net_dates(value: Any) -> Any:
+    """Rewrite the API's ISO datetimes into the ``/Date(ms)/`` form that stored
+    ``raw_json``, the local cache and the analysis rules use. A value without a
+    zone (contract lists) is Sofia local time.
+    """
+    if isinstance(value, dict):
+        return {k: _to_net_dates(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_to_net_dates(v) for v in value]
+    if not isinstance(value, str) or not _ISO_DATETIME_RE.fullmatch(value):
+        return value
+    moment = dt.datetime.fromisoformat(value)
+    offset = ""
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=_SOFIA)
+        offset = moment.strftime("%z")
+    millis = (moment - dt.datetime(1970, 1, 1, tzinfo=dt.UTC)) // dt.timedelta(milliseconds=1)
+    return f"/Date({millis}{offset})/"
 
 
 def _value_by_currency(
@@ -422,7 +444,7 @@ class EopScraper(Scraper):
         page_size: int = 50,
         delay: float = 1.0,
         max_pages: int | None = None,
-        max_retries: int = 3,
+        max_retries: int = 5,  # the portal drops ~1 request in 10 without replying
         client: httpx.Client | None = None,
     ) -> None:
         self.org_name = org_name
@@ -454,11 +476,16 @@ class EopScraper(Scraper):
             self._client.close()
 
     # ------------------------------------------------------------------
-    # Low-level transport: POST with cache + retry/backoff + polite delay.
+    # Low-level transport: POST/GET with cache + retry/backoff + polite delay.
     # ------------------------------------------------------------------
     def _post(
-        self, method: str, body: dict[str, Any], cache_key: str | None = None
+        self,
+        method: str,
+        body: dict[str, Any],
+        cache_key: str | None = None,
+        verb: str = "POST",
     ) -> dict[str, Any]:
+        """Call ``<Controller>/<Method>``; for ``GET``, `body` is the query string."""
         cache_file = self.cache_dir / f"{cache_key}.json" if cache_key else None
         if cache_file is not None and cache_file.exists():
             return json.loads(cache_file.read_text(encoding="utf-8"))
@@ -467,9 +494,10 @@ class EopScraper(Scraper):
         data: dict[str, Any] | None = None
         for attempt in range(1, self.max_retries + 1):
             try:
-                response = self._client.post(f"/{method}", json=body)
+                payload = {"params": body} if verb == "GET" else {"json": body}
+                response = self._client.request(verb, f"/{method}", **payload)
                 response.raise_for_status()
-                data = response.json()
+                data = _to_net_dates(response.json())
                 last_exc = None
                 break
             except (httpx.HTTPError, ValueError) as exc:
@@ -495,7 +523,7 @@ class EopScraper(Scraper):
     def search_organization(self, name: str) -> dict[str, Any]:
         """GetContractingAuthoritySearchResult: buyer/organization lookup by name."""
         body = {
-            "request": {
+            "Request": {
                 "ActivityTypeGroup": None,
                 "ContractingAuthorityTypeId": None,
                 "ContractingAuthorityName": name,
@@ -514,14 +542,14 @@ class EopScraper(Scraper):
             }
         }
         cache_key = f"org_search_{_safe_filename_fragment(name)}"
-        return self._post("GetContractingAuthoritySearchResult", body, cache_key=cache_key)
+        return self._post("Search/GetContractingAuthoritySearchResult", body, cache_key=cache_key)
 
     def list_procurements(self, org_id: int, page_size: int = 50) -> list[dict[str, Any]]:
         """GetProcurementsByOrganization, paginated via StartIndex/EndIndex."""
         return self._paginate(
-            method="GetProcurementsByOrganization",
+            method="Search/GetProcurementsByOrganization",
             make_body=lambda start, end: {
-                "request": {"OrganizationId": org_id, "StartIndex": start, "EndIndex": end}
+                "Request": {"OrganizationId": org_id, "StartIndex": start, "EndIndex": end}
             },
             cache_prefix=f"procurements_org{org_id}",
             page_size=page_size,
@@ -530,14 +558,14 @@ class EopScraper(Scraper):
     def list_contracts(self, org_guid: str, page_size: int = 50) -> list[dict[str, Any]]:
         """GetContractsByOrganization, paginated via StartIndex/EndIndex."""
         return self._paginate(
-            method="GetContractsByOrganization",
+            method="Search/GetContractsByOrganization",
             make_body=lambda start, end: {
-                "request": {
+                "Request": {
                     "ParticipantGuid": org_guid,
                     "StartIndex": start,
                     "EndIndex": end,
                 },
-                "role": 1,
+                "Role": 1,
             },
             cache_prefix=f"contracts_org{_safe_filename_fragment(org_guid)[:8]}",
             page_size=page_size,
@@ -546,13 +574,21 @@ class EopScraper(Scraper):
     def tender_details(self, tender_id: int) -> dict[str, Any]:
         """GetPublishedTenderDetails: one procedure's full detail."""
         body = {"tenderId": tender_id, "ianaTimeZone": "Europe/Sofia"}
-        return self._post("GetPublishedTenderDetails", body, cache_key=f"tender_{tender_id}")
+        return self._post(
+            "PublishedTenders/GetPublishedTenderDetails",
+            body,
+            cache_key=f"tender_{tender_id}",
+            verb="GET",
+        )
 
     def contract_items(self, tender_id: int) -> dict[str, Any]:
         """GetPublishedContractListItems: a procedure's 'Договори' tab."""
         body = {"tenderId": tender_id, "ianaTimeZone": "Europe/Sofia"}
         return self._post(
-            "GetPublishedContractListItems", body, cache_key=f"contract_items_{tender_id}"
+            "PublishedTenders/GetPublishedContractListItems",
+            body,
+            cache_key=f"contract_items_{tender_id}",
+            verb="GET",
         )
 
     def _paginate(
@@ -657,12 +693,14 @@ class EopScraper(Scraper):
     ) -> dict[str, Any]:
         tender_id = contract.get("TenderId")
         currency_code = contract.get("Currency")
-        # The API always supplies an EUR figure (``*ValueEuro``) regardless of the
-        # contract's original currency; pre-2026 contracts are in BGN (code 3) and
-        # the ``Current*`` fields are the EUR-converted amounts (CurrentContractCurrency 1).
-        contract_eur = contract.get("CurrentContractValueEuro")
+        # The value at signing, like ``contract_value_bgn`` below. The API always
+        # supplies it in EUR (``ContractValueEuro``) whatever the contract's own
+        # currency. ``Current*`` is the value after amendments, which the rules read
+        # from ``raw_json``: until 2026-11 the portal mostly repeated the signing
+        # value in ``CurrentContractValueEuro``; since then it is the real one.
+        contract_eur = contract.get("ContractValueEuro")
         if contract_eur is None:
-            contract_eur = contract.get("ContractValueEuro")
+            contract_eur = contract.get("CurrentContractValueEuro")
         if contract_eur is None:
             contract_eur, _ = _value_by_currency(contract.get("CurrentContractValue"), contract.get("CurrentContractCurrency"))
         contract_bgn = None
@@ -686,7 +724,8 @@ class EopScraper(Scraper):
 
         return {
             "source": "eop",
-            "source_id": str(contract.get("ContractNumber")),
+            # a design-contest contract has no number: keep its procedure's id
+            "source_id": str(contract.get("ContractNumber") or tender_id),
             "title": title,
             "cpv_code": cpv_code,
             "procedure_type": contract.get("ProcedureType"),

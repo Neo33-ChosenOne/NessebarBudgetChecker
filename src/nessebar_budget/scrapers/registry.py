@@ -532,6 +532,11 @@ class RegistryScraper(Scraper):
                         time.sleep(wait)
                     continue
                 response.raise_for_status()
+                if not response.content:
+                    # 200 with no body is how the registry answers for an ЕИК it
+                    # has no deed for; retrying only burns the rate limit.
+                    time.sleep(self.delay)
+                    raise LookupError("empty response: no deed for this ЕИК")
                 data = response.json()
                 time.sleep(self.delay)
                 return data

@@ -146,9 +146,10 @@ def _step_scrape_registry(settings: Settings) -> dict[str, Any]:
     with get_session() as session:
         eiks = distinct_contractor_eiks(session)
 
-    # 2 s between requests drew ~30 HTTP 429s per run (2026-10-08 CI run);
-    # 4 s keeps the ~160 lookups to ~11 minutes without the retry waits.
-    scraper = RegistryScraper(delay=4.0)
+    # The register allows about 5 requests a minute (observed, not documented):
+    # at 4 s nearly every lookup drew a 429 and its retry waits. 12 s stays
+    # under the limit and takes the same ~30 minutes for ~150 lookups.
+    scraper = RegistryScraper(delay=12.0)
     try:
         records = scraper.fetch(eiks)
     finally:

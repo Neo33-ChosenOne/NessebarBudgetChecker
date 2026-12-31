@@ -14,12 +14,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import httpx
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
 from nessebar_budget.db.models import Base, Official
 from nessebar_budget.db.repo import upsert_official
 from nessebar_budget.scrapers.declarations import (
+    DeclarationsScraper,
     _candidate_full_names,
     normalize_name,
     parse_declaration_text,
@@ -481,3 +483,19 @@ class TestUpsertOfficial:
         assert official.name == "Николай Пандазиев"
         assert official.short_name == "Николай Пандазиев"
         assert official.name_source_url is None
+
+
+def test_composition_names_are_read_from_the_archive_sites_500_body(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, html="<img src='a.jpg'/>Пейчо Колев Колев<br/>")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    scraper = DeclarationsScraper(client=client, max_retries=1)
+    scraper.delay = 0.0
+    names = scraper.fetch_full_names()
+
+    # Only the archive host's 500 body is trusted; the other sources are skipped.
+    assert list(names) == [("2019-2023", "councillor")]
+    assert names[("2019-2023", "councillor")][0][0] == "Пейчо Колев Колев"

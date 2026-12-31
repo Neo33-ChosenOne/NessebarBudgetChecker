@@ -224,6 +224,10 @@ class NesebarSiteScraper(Scraper):
                 response.raise_for_status()
                 return response
             except httpx.HTTPError as exc:
+                if isinstance(exc, httpx.HTTPStatusError):
+                    status = exc.response.status_code
+                    if 400 <= status < 500 and status != 429:
+                        raise  # a dead link stays dead; the caller logs it
                 last_exc = exc
                 logger.warning(
                     "nesebar_site: GET %s attempt %d/%d failed: %s", url, attempt, self.max_retries, exc

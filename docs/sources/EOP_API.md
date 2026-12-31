@@ -13,7 +13,28 @@ General transport notes:
 - Dates are .NET JSON dates: `"/Date(1789678800000+0300)/"` (epoch ms, optional UTC-offset suffix).
 - No rate limiting observed: ~15-20 calls over a few minutes from one IP, no 429s, no slowdown. Still, be polite (the task's own ≤1 req/sec guidance was followed).
 
-## Methods
+## Current API: `https://service.eop.bg/api/v1` (checked 2026-12-31)
+
+Since about 2026-11-30 `NX1Service.svc` answers `401` with `WWW-Authenticate: Bearer`. The public
+app.eop.bg now uses a REST API that needs no token or cookie, and so does `scrapers/eop.py`:
+
+| Call | Input |
+|---|---|
+| `POST Search/GetContractingAuthoritySearchResult` | `{"Request": {"ContractingAuthorityName": "Несебър", "Status": "2", "StartIndex": 1, "EndIndex": 10, "OrderColumn": "BatchNumber", "OrderAscending": true, ...}}` |
+| `POST Search/GetProcurementsByOrganization` | `{"Request": {"OrganizationId": 28046, "StartIndex": 1, "EndIndex": 50}}` |
+| `POST Search/GetContractsByOrganization` | `{"Request": {"ParticipantGuid": "<OrganizationGuid>", "StartIndex": 1, "EndIndex": 50}, "Role": 1}` |
+| `GET PublishedTenders/GetPublishedTenderDetails` | `?tenderId=595341&ianaTimeZone=Europe/Sofia` |
+| `GET PublishedTenders/GetPublishedContractListItems` | same query |
+
+Response fields are the same as below. Dates are now ISO strings: with `Z` they are UTC, without a
+zone (the contract list) they are Sofia local time. The scraper converts them back to `/Date(ms)/`.
+
+One field changed meaning: `CurrentContractValueEuro` is now the contract's value after amendments.
+The old service mostly repeated the value at signing there. `contract_value_eur` is therefore taken
+from `ContractValueEuro` (the value at signing, the same in both services); the amended value stays
+in `raw_json`, where the rules read `CurrentContractValue`.
+
+## Old `NX1Service.svc` methods (captured 2026-10-06; field notes still apply)
 
 ### 1. `GetContractingAuthoritySearchResult` — buyer/organization lookup
 Request:

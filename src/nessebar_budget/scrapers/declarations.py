@@ -609,8 +609,18 @@ class DeclarationsScraper(Scraper):
             try:
                 response = self._get(url)
             except httpx.HTTPError as exc:
-                logger.warning("declarations: could not fetch composition page %s: %s", url, exc)
-                continue
+                # The old council site answers 500 on every page but still
+                # sends the roster in the body.
+                if not (
+                    isinstance(exc, httpx.HTTPStatusError)
+                    and exc.request.url.host == "archive.os-nessebar.eu"
+                    and _candidate_full_names(exc.response.text)
+                ):
+                    logger.warning(
+                        "declarations: could not fetch composition page %s: %s", url, exc
+                    )
+                    continue
+                response = exc.response
             self._save_html_cache(url, response.text)
             for candidate_name in _candidate_full_names(response.text):
                 by_key.setdefault((mandate, role), []).append((candidate_name, url))

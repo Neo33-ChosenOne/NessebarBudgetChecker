@@ -397,6 +397,8 @@ def registry_scraper(tmp_path, monkeypatch):
             return httpx.Response(200, json=deed)
         if eik == "429000000":
             return httpx.Response(429, text="Too Many Requests")
+        if eik == "200000000":
+            return httpx.Response(200)
         if eik == "404000000":
             return httpx.Response(404, text="Not Found")
         return httpx.Response(404, json={"error": f"unhandled eik {eik}"})
@@ -431,6 +433,12 @@ def test_registry_scraper_404_is_a_recorded_failure_not_a_crash(
     assert records == []
     assert len(registry_scraper.failures) == 1
     assert registry_scraper.failures[0][0] == "404000000"
+
+
+def test_registry_scraper_empty_body_is_not_retried(registry_scraper: RegistryScraper) -> None:
+    assert registry_scraper.fetch(["200000000"]) == []
+    assert registry_scraper.failures[0][0] == "200000000"
+    assert registry_scraper._calls["count"] == 1  # type: ignore[attr-defined]
 
 
 def test_registry_scraper_429_retries_then_gives_up_gracefully(

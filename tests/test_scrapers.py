@@ -40,14 +40,24 @@ def eop_scraper(tmp_path, monkeypatch) -> EopScraper:
     contract_items_595341 = _load("eop_contract_detail_595341.json")
 
     def handler(request: httpx.Request) -> httpx.Response:
-        method = request.url.path.rsplit("/", 1)[-1]
+        # The saved samples predate the /api/v1 move; the response shapes are
+        # unchanged apart from dates (see test_eop_converts_iso_dates_from_v1_api).
+        verb_path = f"{request.method} {request.url.path.removeprefix('/api/v1/')}"
+        method = verb_path.rsplit("/", 1)[-1]
+        assert verb_path in {
+            "POST Search/GetContractingAuthoritySearchResult",
+            "POST Search/GetProcurementsByOrganization",
+            "POST Search/GetContractsByOrganization",
+            "GET PublishedTenders/GetPublishedTenderDetails",
+            "GET PublishedTenders/GetPublishedContractListItems",
+        }
         body = json.loads(request.content or b"{}")
 
         if method == "GetContractingAuthoritySearchResult":
             return httpx.Response(200, json=org)
 
         if method == "GetProcurementsByOrganization":
-            start = body["request"]["StartIndex"]
+            start = body["Request"]["StartIndex"]
             if start == 1:
                 return httpx.Response(200, json=procedures_page1)
             return httpx.Response(
@@ -56,7 +66,7 @@ def eop_scraper(tmp_path, monkeypatch) -> EopScraper:
             )
 
         if method == "GetContractsByOrganization":
-            start = body["request"]["StartIndex"]
+            start = body["Request"]["StartIndex"]
             if start == 1:
                 return httpx.Response(200, json=contracts_page1)
             return httpx.Response(
@@ -65,7 +75,7 @@ def eop_scraper(tmp_path, monkeypatch) -> EopScraper:
             )
 
         if method == "GetPublishedTenderDetails":
-            tender_id = body["tenderId"]
+            tender_id = int(request.url.params["tenderId"])
             if tender_id == 595341:
                 return httpx.Response(200, json=tender_detail_595341)
             # Other tender ids in the fixture pages have no saved detail sample;
@@ -76,7 +86,7 @@ def eop_scraper(tmp_path, monkeypatch) -> EopScraper:
             )
 
         if method == "GetPublishedContractListItems":
-            tender_id = body["tenderId"]
+            tender_id = int(request.url.params["tenderId"])
             if tender_id == 595341:
                 return httpx.Response(200, json=contract_items_595341)
             return httpx.Response(200, json={"ContractListItems": [], "Lots": []})
@@ -85,7 +95,7 @@ def eop_scraper(tmp_path, monkeypatch) -> EopScraper:
 
     client = httpx.Client(
         transport=httpx.MockTransport(handler),
-        base_url="https://service.eop.bg/NX1Service.svc",
+        base_url="https://service.eop.bg/api/v1",
     )
     # delay=0: these are mocked, in-process calls -- the politeness delay only
     # matters against the real, live service.eop.bg.
@@ -175,6 +185,34 @@ def test_eop_net_date_parsing() -> None:
     assert parsed is not None
     assert parsed.year == 2026
     assert parsed.tzinfo is None  # naive, stored as UTC
+
+
+def test_eop_converts_iso_dates_from_v1_api(tmp_path, monkeypatch) -> None:
+    """Real /api/v1 values for contract 266822 / tender 595341 (captured
+    2026-12-31) must come out exactly as the old API delivered them: zoneless
+    values are Sofia local time, "Z" values are UTC."""
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    captured = {
+        "ContractDate": "2026-09-18T00:00:00",
+        "TedPublishDate": "2026-09-25T02:16:34",
+        "PublicationDate": "2026-07-13T02:10:19.653Z",
+        "Winter": "2026-12-21T03:20:54",
+        "Fraction7": "2026-12-31T11:05:13.4233333",
+        "TenderNumber": "00126-2026-0042",
+    }
+    client = httpx.Client(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"Rows": [captured]})),
+        base_url="https://service.eop.bg/api/v1",
+    )
+    data = EopScraper(client=client, delay=0.0)._post("Search/X", {})
+    assert data["Rows"][0] == {
+        "ContractDate": "/Date(1789678800000+0300)/",
+        "TedPublishDate": "/Date(1790291794000+0300)/",
+        "PublicationDate": "/Date(1783908619653)/",
+        "Winter": "/Date(1797816054000+0200)/",
+        "Fraction7": "/Date(1798707913423+0200)/",
+        "TenderNumber": "00126-2026-0042",
+    }
 
 
 def test_eop_fetch_sets_cpv_code_and_notice_text_from_tender_detail(
@@ -582,3 +620,20 @@ def test_upsert_ignores_float_noise_and_volatile_ids_but_not_real_changes(db_ses
         "raw_json": {"contract": {"ContractReportId": 3, "CurrentContractValueEuro": 3100.0}},
     }
     assert upsert_procurements(db_session, [annexed]) == (0, 1)
+
+
+@pytest.mark.parametrize(("status", "expected_calls"), [(404, 1), (429, 2), (503, 2)])
+def test_nesebar_site_retries_only_transient_statuses(tmp_path, status, expected_calls) -> None:
+    from nessebar_budget.scrapers.nesebar_site import NesebarSiteScraper
+
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(status)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    scraper = NesebarSiteScraper(cache_dir=tmp_path, delay=0.0, max_retries=2, client=client)
+    with pytest.raises(httpx.HTTPStatusError):
+        scraper._get("https://www.nesebar.bg/missing.xlsx")
+    assert len(calls) == expected_calls
