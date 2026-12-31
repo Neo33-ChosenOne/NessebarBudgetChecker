@@ -263,7 +263,8 @@ def _sync(
             params=fields,
             files={"file": (name, pdf, "application/pdf")},
         )
-        r.raise_for_status()
+        if r.is_error:  # with the server's own words, which the status line lacks
+            raise RuntimeError(f"OSN refused {name}: {r.status_code} {r.text[:300]}")
         # OSN derives the identity from the file on its side; confirm it read it as
         # expected before sending the next one.
         if key not in osn_keys(osn, token, kind):
